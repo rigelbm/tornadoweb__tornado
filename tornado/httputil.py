@@ -187,6 +187,17 @@ class HTTPHeaders(StrMutableMapping):
         pass
 
     def __init__(self, *args: typing.Any, **kwargs: str) -> None:  # noqa: F811
+        # _as_list holds the full set of values for each header, preserving
+        # duplicates.
+        #
+        # _dict is a cache of the comma-joined representation used by the
+        # MutableMapping interface (i.e. ``headers[name]``). It is invalidated
+        # when a header gains an additional value.
+        #
+        # This avoids quadratic behavior when parsing messages with many
+        # repeated headers (for example, repeated "Set-Cookie" headers),
+        # which previously rebuilt an increasingly-long comma-joined string
+        # on every call to add().
         self._dict = {}  # type: typing.Dict[str, str]
         self._as_list = {}  # type: typing.Dict[str, typing.List[str]]
         self._last_key = None  # type: Optional[str]
@@ -214,13 +225,14 @@ class HTTPHeaders(StrMutableMapping):
                 raise HTTPInputError("Invalid header value %r" % value)
         norm_name = _normalize_header(name)
         self._last_key = norm_name
-        if norm_name in self:
-            self._dict[norm_name] = (
-                native_str(self[norm_name]) + "," + native_str(value)
-            )
-            self._as_list[norm_name].append(value)
+        values = self._as_list.get(norm_name)
+        if values is not None:
+            values.append(value)
+            # Invalidate the comma-joined cache; it will be rebuilt on demand.
+            self._dict.pop(norm_name, None)
         else:
-            self[norm_name] = value
+            self._as_list[norm_name] = [value]
+            self._dict[norm_name] = value
 
     def get_list(self, name: str) -> List[str]:
         """Returns all values for the given header as a list."""
@@ -278,7 +290,7 @@ class HTTPHeaders(StrMutableMapping):
                 if _FORBIDDEN_HEADER_CHARS_RE.search(new_part):
                     raise HTTPInputError("Invalid header value %r" % new_part)
             self._as_list[self._last_key][-1] += new_part
-            self._dict[self._last_key] += new_part
+            self._dict.pop(self._last_key, None)
         else:
             try:
                 name, value = line.split(":", 1)
@@ -333,22 +345,37 @@ class HTTPHeaders(StrMutableMapping):
 
     def __setitem__(self, name: str, value: str) -> None:
         norm_name = _normalize_header(name)
-        self._dict[norm_name] = value
         self._as_list[norm_name] = [value]
+        self._dict[norm_name] = value
 
     def __getitem__(self, name: str) -> str:
-        return self._dict[_normalize_header(name)]
+        norm_name = _normalize_header(name)
+        cached = self._dict.get(norm_name)
+        if cached is not None:
+            return cached
+        values = self._as_list[norm_name]
+        # Cache the comma-joined representation for subsequent lookups.
+        joined = ",".join([native_str(v) for v in values])
+        self._dict[norm_name] = joined
+        return joined
 
     def __delitem__(self, name: str) -> None:
         norm_name = _normalize_header(name)
-        del self._dict[norm_name]
         del self._as_list[norm_name]
+        self._dict.pop(norm_name, None)
 
     def __len__(self) -> int:
-        return len(self._dict)
+        return len(self._as_list)
 
     def __iter__(self) -> Iterator[typing.Any]:
-        return iter(self._dict)
+        return iter(self._as_list)
+
+    def __contains__(self, name: object) -> bool:
+        # Avoid MutableMapping's default __contains__, which calls __getitem__
+        # and may trigger an unnecessary join for multi-value headers.
+        if not isinstance(name, str):
+            return False
+        return _normalize_header(name) in self._as_list
 
     def copy(self) -> "HTTPHeaders":
         # defined in dict but not in MutableMapping.
