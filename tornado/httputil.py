@@ -190,6 +190,7 @@ class HTTPHeaders(StrMutableMapping):
         self._dict = {}  # type: typing.Dict[str, str]
         self._as_list = {}  # type: typing.Dict[str, typing.List[str]]
         self._last_key = None  # type: Optional[str]
+        self._dirty = set()  # type: typing.Set[str]
         if len(args) == 1 and len(kwargs) == 0 and isinstance(args[0], HTTPHeaders):
             # Copy constructor
             for k, v in args[0].get_all():
@@ -214,11 +215,9 @@ class HTTPHeaders(StrMutableMapping):
                 raise HTTPInputError("Invalid header value %r" % value)
         norm_name = _normalize_header(name)
         self._last_key = norm_name
-        if norm_name in self:
-            self._dict[norm_name] = (
-                native_str(self[norm_name]) + "," + native_str(value)
-            )
+        if norm_name in self._dict:
             self._as_list[norm_name].append(value)
+            self._dirty.add(norm_name)
         else:
             self[norm_name] = value
 
@@ -278,7 +277,10 @@ class HTTPHeaders(StrMutableMapping):
                 if _FORBIDDEN_HEADER_CHARS_RE.search(new_part):
                     raise HTTPInputError("Invalid header value %r" % new_part)
             self._as_list[self._last_key][-1] += new_part
-            self._dict[self._last_key] += new_part
+            if self._last_key in self._dirty:
+                pass  # _dict will be rebuilt from _as_list on access
+            else:
+                self._dict[self._last_key] += new_part
         else:
             try:
                 name, value = line.split(":", 1)
@@ -335,14 +337,20 @@ class HTTPHeaders(StrMutableMapping):
         norm_name = _normalize_header(name)
         self._dict[norm_name] = value
         self._as_list[norm_name] = [value]
+        self._dirty.discard(norm_name)
 
     def __getitem__(self, name: str) -> str:
-        return self._dict[_normalize_header(name)]
+        norm_name = _normalize_header(name)
+        if norm_name in self._dirty:
+            self._dict[norm_name] = ",".join(self._as_list[norm_name])
+            self._dirty.discard(norm_name)
+        return self._dict[norm_name]
 
     def __delitem__(self, name: str) -> None:
         norm_name = _normalize_header(name)
         del self._dict[norm_name]
         del self._as_list[norm_name]
+        self._dirty.discard(norm_name)
 
     def __len__(self) -> int:
         return len(self._dict)
