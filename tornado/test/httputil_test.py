@@ -471,6 +471,146 @@ Foo: even
             with self.assertRaises(HTTPInputError):
                 headers.add(name, "bar")
 
+    def test_linear_performance(self):
+        def f(n):
+            start = time.time()
+            headers = HTTPHeaders()
+            for i in range(n):
+                headers.add("X-Foo", "bar")
+            return time.time() - start
+
+        # This runs under 50ms on my laptop as of 2025-12-09.
+        d1 = f(10_000)
+        d2 = f(100_000)
+        if d2 / d1 > 20:
+            # d2 should be about 10x d1 but allow a wide margin for variability.
+            self.fail(f"HTTPHeaders.add() does not scale linearly: {d1=} vs {d2=}")
+
+    def test_repeated_headers_combined_correctly(self):
+        # Test that repeated headers are properly combined with commas
+        headers = HTTPHeaders()
+        headers.add("X-Custom", "value1")
+        headers.add("X-Custom", "value2")
+        headers.add("X-Custom", "value3")
+        self.assertEqual(headers["X-Custom"], "value1,value2,value3")
+
+    def test_repeated_headers_get_list(self):
+        # Test that get_list returns all values for repeated headers
+        headers = HTTPHeaders()
+        headers.add("Accept", "text/html")
+        headers.add("Accept", "application/json")
+        headers.add("Accept", "text/plain")
+        self.assertEqual(headers.get_list("Accept"), ["text/html", "application/json", "text/plain"])
+
+    def test_repeated_headers_get_all(self):
+        # Test that get_all returns all name-value pairs
+        headers = HTTPHeaders()
+        headers.add("Cookie", "a=1")
+        headers.add("Cookie", "b=2")
+        headers.add("Other", "value")
+        all_headers = sorted(headers.get_all())
+        self.assertEqual(all_headers, [("Cookie", "a=1"), ("Cookie", "b=2"), ("Other", "value")])
+
+    def test_repeated_headers_via_parse(self):
+        # Test that parsing HTTP headers with repeated names works correctly
+        data = "X-Header: val1\r\nX-Header: val2\r\nX-Header: val3\r\n"
+        headers = HTTPHeaders.parse(data)
+        self.assertEqual(headers["X-Header"], "val1,val2,val3")
+        self.assertEqual(headers.get_list("X-Header"), ["val1", "val2", "val3"])
+
+    def test_repeated_headers_with_parse_line(self):
+        # Test that parse_line correctly handles repeated headers
+        headers = HTTPHeaders()
+        headers.parse_line("Content-Type: text/html")
+        headers.parse_line("X-Repeat: first")
+        headers.parse_line("X-Repeat: second")
+        headers.parse_line("X-Repeat: third")
+        self.assertEqual(headers["X-Repeat"], "first,second,third")
+        self.assertEqual(headers.get_list("X-Repeat"), ["first", "second", "third"])
+
+    def test_repeated_headers_after_setitem(self):
+        # Test that setting a header after adding multiples replaces all values
+        headers = HTTPHeaders()
+        headers.add("X-Test", "one")
+        headers.add("X-Test", "two")
+        headers.add("X-Test", "three")
+        self.assertEqual(headers["X-Test"], "one,two,three")
+        # Now replace with a single value
+        headers["X-Test"] = "single"
+        self.assertEqual(headers["X-Test"], "single")
+        self.assertEqual(headers.get_list("X-Test"), ["single"])
+
+    def test_repeated_headers_deletion(self):
+        # Test that deleting a header with multiple values removes all of them
+        headers = HTTPHeaders()
+        headers.add("X-Delete", "a")
+        headers.add("X-Delete", "b")
+        headers.add("X-Delete", "c")
+        headers.add("X-Keep", "value")
+        self.assertIn("X-Delete", headers)
+        # Access the header to populate the cache before deletion
+        _ = headers["X-Delete"]
+        del headers["X-Delete"]
+        self.assertNotIn("X-Delete", headers)
+        self.assertEqual(headers["X-Keep"], "value")
+
+    def test_contains_with_repeated_headers(self):
+        # Test that __contains__ works efficiently with repeated headers
+        headers = HTTPHeaders()
+        for i in range(1000):
+            headers.add("X-Many", f"value{i}")
+        # This should not trigger expensive concatenation
+        self.assertTrue("X-Many" in headers)
+        self.assertFalse("X-Not-Present" in headers)
+
+    def test_repeated_headers_multiline_continuation(self):
+        # Test that line continuation works with repeated headers
+        data = "X-Multi: part1\r\n continued\r\nX-Multi: part2\r\n also-continued\r\n"
+        headers = HTTPHeaders.parse(data)
+        self.assertEqual(headers.get_list("X-Multi"), ["part1 continued", "part2 also-continued"])
+        self.assertEqual(headers["X-Multi"], "part1 continued,part2 also-continued")
+
+    def test_large_number_of_repeated_headers(self):
+        # Test that a large number of repeated headers doesn't cause performance issues
+        headers = HTTPHeaders()
+        n = 10000
+        for i in range(n):
+            headers.add("X-Large", f"val{i}")
+        # Accessing the header should still be reasonably fast
+        start = time.time()
+        result = headers["X-Large"]
+        elapsed = time.time() - start
+        # This should complete in well under 1 second even for 10k values
+        self.assertLess(elapsed, 1.0)
+        # Verify correctness
+        self.assertEqual(len(headers.get_list("X-Large")), n)
+        # Check that combined value starts and ends correctly
+        self.assertTrue(result.startswith("val0,"))
+        self.assertTrue(result.endswith(",val9999"))
+
+    def test_repeated_headers_case_insensitive(self):
+        # Test that repeated headers with different case are treated as the same header
+        headers = HTTPHeaders()
+        headers.add("x-custom", "first")
+        headers.add("X-Custom", "second")
+        headers.add("X-CUSTOM", "third")
+        self.assertEqual(headers["x-custom"], "first,second,third")
+        self.assertEqual(headers.get_list("X-CUSTOM"), ["first", "second", "third"])
+
+    def test_repeated_headers_copy(self):
+        # Test that copying headers with repeated values works correctly
+        headers1 = HTTPHeaders()
+        headers1.add("X-Copy", "a")
+        headers1.add("X-Copy", "b")
+        headers1.add("X-Copy", "c")
+        headers2 = headers1.copy()
+        self.assertEqual(headers2["X-Copy"], "a,b,c")
+        self.assertEqual(headers2.get_list("X-Copy"), ["a", "b", "c"])
+        # Modifying copy should not affect original
+        headers2.add("X-Copy", "d")
+        self.assertEqual(headers1["X-Copy"], "a,b,c")
+        self.assertEqual(headers2["X-Copy"], "a,b,c,d")
+
 
 class FormatTimestampTest(unittest.TestCase):
     # Make sure that all the input types are supported.
